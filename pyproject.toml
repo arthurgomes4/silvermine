@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "silvermine"
+version = "0.1.0"
+description = "Keyword-driven web sources to per-session silver bundles of canonical, ordered content blocks."
+requires-python = ">=3.11"
+dependencies = [
+    "crawl4ai",
+    "docling",
+    "httpx",
+]
+
+[project.scripts]
+silvermine = "silvermine.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/silvermine"]
