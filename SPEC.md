@@ -2,7 +2,7 @@
 
 The pipeline is a **file-based system for accumulating expansive LLM research material** from keyword-driven web sources. It is intended to be operated and debugged by the same developer who built it. No graphical user interface, interactive workflow, or polished user experience is required; any such conveniences are **(optional)**.
 
-The pipeline turns keyword-driven web sources into per-session **silver bundles** of canonical, ordered content blocks. It preserves raw source evidence separately so every derived artifact can be traced back to the page and search result that produced it.
+The pipeline turns keyword-driven web sources into per-session **silver bundles** of canonical, ordered content blocks. It preserves format-specific source evidence separately so every derived artifact can be traced back to the page and search result that produced it: rendered HTML for web pages and original PDF bytes for PDFs.
 
 The complete core path is:
 
@@ -11,7 +11,7 @@ run input
 → session initialization
 → SERP discovery
 → URL selection and deduplication
-→ dual-fetch and raw-page persistence
+→ dual-fetch and format-specific ground-truth persistence
 → parse and normalize
 → ordered blocks and assets
 → bundle persistence and session indexing
@@ -33,8 +33,8 @@ The pipeline is a deterministic, resumable batch process.
 3. Discover SERP results and checkpoint each successful page.
 4. Select and deduplicate unique URLs, then write the document queue.
 5. For each queued document:
-   1. Attempt the primary fetch.
-   2. On primary failure, attempt the fallback fetch.
+   1. Attempt the local Crawl4AI fetch.
+   2. On local failure, attempt Crawl4AI through Bright Data Scraping Browser.
    3. On both failures, record the fetch failure and continue to the next document.
 6. Parse and normalize each successfully fetched document by content type.
 7. Extract ordered blocks and assets. Individual asset failures are recorded and do not stop extraction.
@@ -47,8 +47,8 @@ The pipeline is a deterministic, resumable batch process.
 |---|---|---|
 | D1 | Input valid? | No → abort before discovery. |
 | D2 | Keyword discovery complete? | Limit reached, provider exhausted, continue fetching, or hard failure. |
-| D3 | Primary fetch success? | No → attempt fallback. |
-| D4 | Fallback fetch success? | No → terminal fetch failure. No raw page is stored. |
+| D3 | Local fetch successful and usable? | No → attempt Bright Data Scraping Browser. |
+| D4 | Scraping Browser fetch successful and usable? | No → terminal fetch failure. No ground-truth page is stored. |
 | D5 | Content type supported? | No → recorded extraction failure. |
 | D6 | Extraction success? | No → recorded extraction failure. |
 | D7 | Individual asset persistence success? | No → image block with `asset_path: null` and an error. |
@@ -129,9 +129,12 @@ This block owns:
 - Rejecting duplicate phrases as a hard failure.
 - Applying defaults: `google`, `en-US`, and `max_pages: 10`.
 - Defaulting the output root to `sessions/`.
-- Reading `BRIGHTDATA_API_KEY` from the environment.
+- Requiring `BRIGHTDATA_CDP_URL` for the fallback fetch path.
+- Requiring `BRIGHTDATA_API_KEY` when the configured SERP provider needs it.
 - Running Crawl4AI locally without a key.
-- Preventing credentials from being written to any artifact.
+- Connecting Crawl4AI to Bright Data Scraping Browser through the configured CDP endpoint on fallback.
+- Preventing credentials or CDP endpoints from being written to any artifact.
+- Rejecting SERP organic result URLs containing userinfo before that SERP page is checkpointed; rejecting such URLs in canonicalization for all other callers.
 - Completing input validation before discovery or SERP requests begin.
 - Generating the session ID and keyword IDs before writing `session.json`.
 - Writing `session.json` before discovery.
@@ -176,7 +179,7 @@ The following are suggestions only, not required acceptance criteria:
 - Missing or invalid inputs.
 - Duplicate phrases.
 - Existing session-directory rejection.
-- Credentials excluded from artifacts.
+- Credentials and CDP endpoints excluded from artifacts.
 - Resume using the original inputs.
 
 ## 4.0 Block 2 — SERP Discovery
@@ -237,7 +240,7 @@ This block owns:
 - Retrying SERP requests up to two times on transport errors, for three attempts total.
 - Aborting the session after retries are exhausted.
 - Hard-failing on an empty response body or malformed provider payload.
-- Treating `max_pages` as a safety cap; reaching it while new URLs are still available is a hard failure.
+- Treating `max_pages` as a safety cap; reaching it before the URL limit or an empty provider page is a hard failure, including when the final page contains only duplicates or unusable URLs.
 
 Canonicalization is defined here because Discovery is its first consumer:
 
@@ -334,7 +337,7 @@ The following are suggestions only, not required acceptance criteria:
 - No-backfill behavior.
 - Non-HTTP(S) filtering.
 
-## 6.0 Block 4 — Dual Fetch and Raw Page Persistence
+## 6.0 Block 4 — Dual Fetch and Ground-Truth Persistence
 
 ### 6.1 Boundary
 
@@ -344,10 +347,12 @@ The following are suggestions only, not required acceptance criteria:
 
 **Outputs:**
 
-- Byte-for-byte raw page at `ground_truth/pages/<document_id>.<ext>` on success.
+- Ground-truth page at `ground_truth/pages/<document_id>.<ext>` on success:
+  - HTML and XHTML: rendered, post-JavaScript HTML returned by Crawl4AI.
+  - PDF: original PDF bytes.
 - Common fetch representation embedded in `document.json`.
 - Fetch checkpoint in `document.json`.
-- Terminal fetch-failure outcome when both fetchers fail.
+- Terminal fetch-failure outcome when both fetch paths fail.
 
 Common fetch representation:
 
@@ -364,22 +369,33 @@ Common fetch representation:
 }
 ```
 
+For HTML and XHTML, `body_path` references the rendered HTML returned by Crawl4AI, not the original network response. For PDFs, `body_path` references the original PDF bytes. Valid `fetcher` values are `crawl4ai` and `brightdata_scraping_browser`.
+
 ### 6.2 Business Logic
 
 This block owns:
 
-- Attempting Crawl4AI first.
-- Attempting Bright Data once after Crawl4AI failure.
-- One attempt per fetcher per document.
-- Defining fetch failure as a raised error, timeout, HTTP `400` or above, or empty body.
-- Storing the fetched body byte-for-byte at `body_path`.
-- Determining the raw-body extension from the response content type.
+- Attempting local Crawl4AI first.
+- Attempting Crawl4AI through Bright Data Scraping Browser once after local failure.
+- One attempt per fetch path per document; the direct-download recovery described below re-requests the URL within the same fetch path and is not an additional attempt or fetcher.
+- Defining fetch failure for either path as a raised error, timeout, HTTP `400` or above, empty body, or detected anti-bot challenge.
+- Detecting challenges from live challenge elements or challenge-iframe sources associated with Cloudflare, PerimeterX, DataDome, or CAPTCHA providers. Article text or code samples that merely mention these systems are not challenges.
+- Not persisting a failed local result before attempting the fallback.
+- Storing rendered HTML unchanged at `body_path` for HTML and XHTML.
+- Storing original PDF bytes unchanged at `body_path` for PDFs.
+- Determining the ground-truth extension from the response content type.
+- Persisting the downloaded PDF response rather than a browser PDF-viewer HTML page.
+- Recovering direct-download navigations (responses the browser converts to file downloads, such as a PDF served with `Content-Disposition: attachment`) within the failing fetch path: when navigation fails specifically because a download started, that path re-requests the URL through the same browser and captures the resulting download — Playwright's download capture locally, the Scraping Browser's download capture remotely — then stores the downloaded bytes. Recovery is PDF-only and introduces no new fetcher.
+- Validating recovered downloads strictly: a non-empty body beginning with `%PDF-` and a content type of `application/pdf` or a generic binary type such as `binary/octet-stream`. A generic binary content type is normalized to `application/pdf` in the common fetch representation. Local recovery additionally requires the captured navigation response's HTTP status below `400`; the Scraping Browser's download capture exposes no HTTP status, so its fetch record stores `http_status: null`.
+- Never accepting a downloaded HTML or XHTML response as rendered HTML; a direct download other than a validated PDF is a fetch failure of that path, and a failed recovery follows the normal fallback order.
 - Following redirects without changing canonical identity.
 - Treating two selected canonical URLs that redirect to the same final URL as two separate documents.
 - Producing a common representation so downstream processing is provider-independent.
 - Processing documents one at a time in deterministic discovery order.
 
-When both fetchers fail:
+The original network HTML is not stored alongside rendered HTML in Version 1.
+
+When both fetch paths fail:
 
 - `ground_truth.page` is `null`.
 - `fetch.error` is set.
@@ -389,23 +405,28 @@ When both fetchers fail:
 
 ### 6.3 Checkpoints and Resume
 
-- Checkpoint `document.json` after fetch.
+- Checkpoint `document.json` after a successful fetch and after a terminal fetch failure.
 - Skip documents already present in the manifest.
-- Reuse an existing raw page when `document.json` records a successful fetch.
-- Treat an existing raw page without a successful fetch record as inconsistent state and a hard failure.
+- Reuse an existing ground-truth page when `document.json` records a successful fetch.
+- Treat an existing ground-truth page without a successful fetch record as inconsistent state and a hard failure.
 - Requiring `sources.jsonl` for document processing. If it does not exist, resume completes discovery first.
 
 ### 6.4 Suggested Tests (optional)
 
 The following are suggestions only, not required acceptance criteria:
 
-- Primary fetch success.
-- Fallback fetch success.
-- Both-fetcher failure.
+- Local fetch success.
+- Scraping Browser fallback success.
+- Challenge markup triggering fallback.
+- Both-fetch-path failure.
 - Timeout, HTTP status, and empty-body handling.
-- Byte preservation.
+- Rendered-HTML preservation.
+- PDF byte preservation.
+- Browser PDF-viewer avoidance.
+- Direct-download PDF recovery.
+- Rejected non-PDF downloads.
 - Redirect identity.
-- Raw-page reuse.
+- Ground-truth page reuse.
 - Inconsistent-state failure.
 
 ## 7.0 Block 5 — Parse and Normalize
@@ -415,13 +436,14 @@ The following are suggestions only, not required acceptance criteria:
 **Input:**
 
 - Successful fetch metadata.
-- Stored raw page.
+- Stored rendered HTML for HTML and XHTML.
+- Stored original PDF bytes for PDFs.
 
 **Outputs:**
 
-- HTML normalized representation.
-- PDF/Docling normalized representation.
-- Raw-page provenance needed by block extraction.
+- Crawl4AI normalized HTML representation.
+- Docling normalized PDF representation.
+- Ground-truth provenance needed by block extraction.
 - Recorded extraction failure for unsupported content types.
 
 The parse result is a logical, potentially in-memory boundary, not a required persisted artifact. It must retain enough structure and provenance to support ordered text, table, and image extraction.
@@ -430,12 +452,14 @@ The parse result is a logical, potentially in-memory boundary, not a required pe
 
 This block owns:
 
-- Routing `text/html` and `application/xhtml+xml` to Markdown-based normalization.
+- Routing `text/html` and `application/xhtml+xml` to Crawl4AI HTML cleanup, Markdown generation, table extraction, and media discovery.
 - Routing `application/pdf` to Docling.
 - Treating all other content types as extraction failures.
-- Preserving reading order, detecting tables, and supporting image download from HTML.
+- Preserving reading order, detecting tables, and supporting image download from rendered HTML.
 - Using Docling for PDF structure, tables, and figures.
-- Retaining the raw page after extraction failure.
+- Using one normalization route per content type in Version 1: Crawl4AI for HTML and XHTML, Docling for PDF.
+- Treating Crawl4AI Markdown as an intermediate representation rather than the final `content.md`.
+- Retaining the ground-truth page after extraction failure.
 - Setting extraction status to `"failed"` on unsupported content types.
 - Continuing with the next document after a recorded extraction failure.
 
@@ -443,11 +467,12 @@ This block owns:
 
 The following are suggestions only, not required acceptance criteria:
 
-- HTML normalization.
+- Rendered-HTML normalization.
 - XHTML normalization.
 - PDF normalization.
 - Unsupported content-type routing.
-- Raw-page retention after extraction failure.
+- Single-parser routing per content type.
+- Ground-truth retention after extraction failure.
 
 ## 8.0 Block 6 — Ordered Block and Asset Extraction
 
@@ -455,7 +480,7 @@ The following are suggestions only, not required acceptance criteria:
 
 **Input:**
 
-- Normalized parser output.
+- Crawl4AI or Docling normalized output.
 - Ground-truth page reference.
 
 **Outputs:**
@@ -487,10 +512,16 @@ Image block example:
 
 This block owns:
 
-- Reading order.
+- Reading order across mixed text, table, and image content.
+- Ordering blocks by source position when Crawl4AI emits tables and media separately from text.
+- Mapping Crawl4AI normalized HTML and Docling normalized PDF output into canonical blocks.
+- Treating Crawl4AI and Docling output as intermediate representations rather than canonical blocks.
 - Document-unique `block_id` values.
 - Verbatim table cells.
-- Header paths, units, periods, footnotes, and provenance.
+- Header paths, units, periods, footnotes, and provenance derived during canonical mapping; neither library is assumed to provide every field directly.
+- Units derived only from one consistent explicit annotation or numeric-cell suffix; absent, ambiguous, or mixed units remain `null` rather than being guessed.
+- Periods derived from recognized standalone years in captions, headers, and period-labelled columns, preserving source order and removing duplicates.
+- Using Crawl4AI media discovery for HTML image candidates and Docling figures for PDF image candidates.
 - Image captions, alt text, nearby text, and provenance.
 - PDF source page numbers and `null` page numbers for HTML.
 - No duplicate asset copy under `ground_truth/`.
@@ -504,6 +535,7 @@ Parsed table values are **(optional)** additional enrichment. Verbatim cells rem
 The following are suggestions only, not required acceptance criteria:
 
 - Mixed-block reading order.
+- Separate-output source-position ordering.
 - Block ID uniqueness.
 - Table-cell preservation.
 - Image provenance.
@@ -551,6 +583,8 @@ sessions/<session_id>/
 
 `content.md`, `blocks.jsonl`, and `assets/` are present only when extraction succeeds.
 
+For HTML and XHTML, `ground_truth.page` records rendered HTML. For PDFs, it records original PDF bytes. Valid `fetcher` values are `crawl4ai` and `brightdata_scraping_browser`; valid `parser` values are `crawl4ai` and `docling`.
+
 `document.json` example:
 
 ```json
@@ -586,7 +620,7 @@ sessions/<session_id>/
 }
 ```
 
-On a fetch failure, `ground_truth.page` is `null`, `fetch.error` is set, and `extraction.status` is `"skipped"`. On an extraction failure, the raw page remains and `extraction.status` is `"failed"`.
+On a fetch failure, `ground_truth.page` is `null`, `fetch.error` is set, and `extraction.status` is `"skipped"`. On an extraction failure, the ground-truth page remains and `extraction.status` is `"failed"`.
 
 `manifest.jsonl` example:
 
@@ -598,7 +632,7 @@ On a fetch failure, `ground_truth.page` is `null`, `fetch.error` is set, and `ex
 
 This block owns:
 
-- Generating `content.md` exclusively from canonical blocks.
+- Generating `content.md` exclusively from canonical blocks, not directly from Crawl4AI Markdown.
 - Rendering text blocks as Markdown.
 - Rendering table blocks as Markdown tables.
 - Rendering image blocks as Markdown image references with captions.
@@ -625,7 +659,8 @@ The following are suggestions only, not required acceptance criteria:
 
 ## 10.0 Shared Write and Identifier Invariants
 
-- Raw pages and `sources.jsonl` are written once and never overwritten.
+- Ground-truth pages and `sources.jsonl` are written once and never overwritten.
+- Ground-truth immutability means rendered HTML for HTML and XHTML, and original PDF bytes for PDFs.
 - SERP keyword files are atomically rewritten after each successful page; existing page responses are never changed.
 - Each JSON or JSONL artifact is written to a temporary file and renamed into place, so a partially written file is never left as an artifact.
 - `manifest.jsonl` is the exception: it is appended and flushed after each document so progress survives a session abort.
@@ -651,7 +686,12 @@ The following extensions are **(optional)** and are not part of Version 1 implem
 - Social posts.
 - Additional source formats.
 
-### 11.2 Developer UX Conveniences (optional)
+### 11.2 Future Retrieval Extensions (optional)
+
+- Direct Web Unlocker API fallback using `render=true`, followed by Crawl4AI raw-HTML processing.
+- Storing the original network HTML alongside rendered HTML.
+
+### 11.3 Developer UX Conveniences (optional)
 
 The following conveniences are **(optional)** and may not displace required loud failures, manifest records, checkpoints, or debugging artifacts:
 

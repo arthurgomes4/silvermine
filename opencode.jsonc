@@ -6,7 +6,17 @@
     // Manually invoked for planning sessions
     "plan": { "model": "opencode-go/kimi-k3.1-pro#max" },
     // Grunt-work subagents GLM delegates to
-    "explore": { "model": "opencode-go/deepseek-v4.1-flash#low" },
-    "general": { "model": "opencode-go/deepseek-v4.1-flash#low" }
+    "explore": { "model": "opencode-go/glm-5.3-flash#low" },
+    "general": { "model": "opencode-go/glm-5.3-flash#low" },
+    // Web research, no approval prompts for web access
+    "research": {
+      "model": "opencode-go/glm-5.3-flash#low",
+      "description": "Web research using search and page fetches",
+      "mode": "subagent",
+      "permissions": [
+        { "action": "webfetch", "resource": "*", "effect": "allow" },
+        { "action": "websearch", "resource": "*", "effect": "allow" }
+      ]
+    }
   }
 }
