@@ -5,12 +5,12 @@ from dataclasses import asdict
 from pathlib import Path
 
 from silvermine import store
-from silvermine.config import RunSpec, load_run
+from silvermine.config import load_run
 from silvermine.discovery import Discovery
-from silvermine.documents import ManifestEntry, process_document
+from silvermine.documents import process_document
 from silvermine.fetchers import BrightDataScrapingBrowserFetcher, Crawl4AIFetcher
 from silvermine.serp import SerpClient
-from silvermine.session import Session, Source
+from silvermine.session import Session
 
 
 def run(run_path: Path, output_root: Path) -> Session:
@@ -25,44 +25,36 @@ def resume(session_dir: Path) -> Session:
 
 
 def _execute(session: Session) -> Session:
-    cdp_url = os.environ.get("BRIGHTDATA_CDP_URL")
-    if not cdp_url:
-        raise RuntimeError("BRIGHTDATA_CDP_URL is not set")
+    # -- URL Discovery stage --
+    # sources.jsonl is the "URL discovery completed" checkpoint: if found when resuming, discovery already
+    # ran, so SERP — and its API key requirement — is skipped entirely.
     if not session.sources_jsonl.exists():
         api_key = os.environ.get("BRIGHTDATA_API_KEY")
         if not api_key:
             raise RuntimeError("BRIGHTDATA_API_KEY is not set")
-        client = _serp(api_key, session.run)
+        client = SerpClient(
+            api_key,
+            session.run.search.engine,
+            session.run.search.locale,
+            zone=os.environ.get("BRIGHTDATA_SERP_ZONE", "serp"),
+        )
         try:
             Discovery(session, client).run()
         finally:
             client.close()
-    _process_sources(session, _fetchers(cdp_url))
-    return session
+    
+    # -- Fetch And Process Stage --
+    cdp_url = os.environ.get("BRIGHTDATA_CDP_URL")
+    if not cdp_url:
+        raise RuntimeError("BRIGHTDATA_CDP_URL is not set")
+    fetchers = [Crawl4AIFetcher(), BrightDataScrapingBrowserFetcher(cdp_url)]
 
-
-def _process_sources(session: Session, fetchers: list) -> None:
-    """Process each queued source once, in order, skipping documents that
-    already have a manifest entry."""
+    # manifest entries mark completed documents; resume skips them and continues from checkpoints
     done = {entry["document_id"] for entry in session.read_manifest()}
+
     for source in session.read_sources():
         if source.document_id in done:
             continue
-        entry = process_document(source, session, fetchers)
-        store.append_jsonl(session.manifest_jsonl, asdict(entry))
-
-
-def _serp(api_key: str, run: RunSpec) -> SerpClient:
-    return SerpClient(
-        api_key,
-        run.search.engine,
-        run.search.locale,
-        zone=os.environ.get("BRIGHTDATA_SERP_ZONE", "serp"),
-    )
-
-
-def _fetchers(cdp_url: str) -> list:
-    return [
-        Crawl4AIFetcher(),
-        BrightDataScrapingBrowserFetcher(cdp_url),
-    ]
+        entry = process_document(source, session, fetchers) # process the document and return the updated line to be added to the manifest
+        store.append_jsonl(session.manifest_jsonl, asdict(entry)) # update the manifest
+    return session

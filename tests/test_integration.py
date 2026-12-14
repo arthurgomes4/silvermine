@@ -141,8 +141,9 @@ def test_real_pipeline_resume_and_manifest(local_server, tmp_path, monkeypatch):
 
     monkeypatch.setenv("BRIGHTDATA_CDP_URL", "wss://unused.example")
     monkeypatch.setenv("BRIGHTDATA_API_KEY", "unused")
-    monkeypatch.setattr(pipeline, "_serp", lambda api_key, run: FakeSerp())
-    monkeypatch.setattr(pipeline, "_fetchers", lambda cdp_url: [ForcedFailure(), Crawl4AIFetcher()])
+    monkeypatch.setattr(pipeline, "SerpClient", lambda api_key, engine, locale, zone: FakeSerp())
+    monkeypatch.setattr(pipeline, "Crawl4AIFetcher", lambda: ForcedFailure())
+    monkeypatch.setattr(pipeline, "BrightDataScrapingBrowserFetcher", lambda cdp_url: Crawl4AIFetcher())
 
     original_append = store.append_jsonl
     interrupt = {"active": True, "appended": 0}
@@ -155,7 +156,7 @@ def test_real_pipeline_resume_and_manifest(local_server, tmp_path, monkeypatch):
 
     monkeypatch.setattr(store, "append_jsonl", append_once)
 
-    run_file = tmp_path / "run.json"
+    run_file = tmp_path / "run.jsonc"
     run_file.write_text(json.dumps({"label": "Integration", "keywords": [{"phrase": "fixture", "url_limit": 4}]}))
     with pytest.raises(RuntimeError, match="interrupt after first document"):
         pipeline.run(run_file, tmp_path / "sessions")

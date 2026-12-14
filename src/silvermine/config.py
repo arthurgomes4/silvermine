@@ -1,8 +1,9 @@
 """Run-file parsing and validation."""
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
+
+import jsonc
 
 
 @dataclass
@@ -38,10 +39,10 @@ def _nonempty_str(value: object, where: str) -> str:
 
 
 def load_run(path: Path) -> RunSpec:
-    """Parse and validate a run JSON file."""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    """Parse and validate a run JSONC file."""
+    data = jsonc.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise ValueError(f"run file must be a JSON object: {path}")
+        raise ValueError(f"run file must be a JSONC object: {path}")
 
     label = _nonempty_str(data.get("label"), "label")
 

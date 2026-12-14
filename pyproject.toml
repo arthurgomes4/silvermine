@@ -11,7 +11,9 @@ dependencies = [
     "crawl4ai",
     "docling",
     "httpx",
+    "json-with-comments>=1.3.0",
     "lxml",
+    "python-dotenv>=1.2.4",
 ]
 
 [project.scripts]

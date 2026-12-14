@@ -7,7 +7,7 @@ from silvermine.config import load_run
 
 
 def write(tmp_path: Path, data) -> Path:
-    path = tmp_path / "run.json"
+    path = tmp_path / "run.jsonc"
     path.write_text(json.dumps(data))
     return path
 
@@ -38,6 +38,33 @@ def test_full_run(tmp_path):
     assert run.search.max_pages == 4
 
 
+def test_jsonc_comments_and_trailing_commas(tmp_path):
+    path = tmp_path / "run.jsonc"
+    path.write_text(
+        """{
+          // Used in the session ID and output directory name.
+          "label": "L",
+          "keywords": [
+            {
+              "phrase": "energy // report",
+              "url_limit": 2,
+            }, /* Comment markers inside strings stay part of the value. */
+          ],
+          "search": {
+            "engine": "google",
+            "locale": "en-GB",
+          },
+        }"""
+    )
+
+    run = load_run(path)
+
+    assert run.keywords[0].phrase == "energy // report"
+    assert run.search.engine == "google"
+    assert run.search.locale == "en-GB"
+    assert run.search.max_pages == 10
+
+
 @pytest.mark.parametrize(
     "patch",
     [
@@ -62,4 +89,4 @@ def test_invalid_runs_fail(tmp_path, patch):
 
 def test_missing_run_file(tmp_path):
     with pytest.raises(FileNotFoundError):
-        load_run(tmp_path / "absent.json")
+        load_run(tmp_path / "absent.jsonc")

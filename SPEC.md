@@ -62,7 +62,7 @@ The final output is the complete `sessions/<session_id>/` directory, not the man
 
 **Inputs:**
 
-- Run JSON file.
+- Run JSONC file.
 - Optional output-root override.
 - Environment credentials.
 - Explicit resume target, when resuming.
@@ -74,9 +74,9 @@ The final output is the complete `sessions/<session_id>/` directory, not the man
 - `session.json`.
 - New or resumed session context.
 
-Run file example:
+Run JSONC example:
 
-```json
+```jsonc
 {
   "label": "European energy market",
   "keywords": [
@@ -92,6 +92,8 @@ Run file example:
   }
 }
 ```
+
+Run files accept JSONC comments and trailing commas.
 
 `session.json` example:
 

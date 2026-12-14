@@ -3,7 +3,12 @@ import os
 from silvermine import cli
 
 
-def test_load_env_reads_dotenv_without_overriding(monkeypatch, tmp_path):
+def _run_main(monkeypatch, tmp_path):
+    monkeypatch.setattr("silvermine.pipeline.run", lambda run_file, output_root: None)
+    cli.main(["run", str(tmp_path / "run.jsonc"), "--output-root", str(tmp_path / "out")])
+
+
+def test_main_loads_env_file_without_overriding(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text(
         "# comment\n"
@@ -14,13 +19,13 @@ def test_load_env_reads_dotenv_without_overriding(monkeypatch, tmp_path):
     )
     monkeypatch.setenv("CLI_TEST_NEW", "existing")
     monkeypatch.delenv("CLI_TEST_BARE", raising=False)
-    cli._load_env()
+    _run_main(monkeypatch, tmp_path)
     assert os.environ["CLI_TEST_NEW"] == "existing"
     assert os.environ["CLI_TEST_BARE"] == "bare"
 
 
-def test_load_env_without_dotenv_is_a_no_op(monkeypatch, tmp_path):
+def test_main_without_env_file_is_a_no_op(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("CLI_TEST_MISSING", raising=False)
-    cli._load_env()
+    _run_main(monkeypatch, tmp_path)
     assert "CLI_TEST_MISSING" not in os.environ
