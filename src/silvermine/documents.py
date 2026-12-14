@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -87,15 +88,25 @@ def _reject_orphan_raw_page(session: Session, document_id: str) -> None:
 def _fetch(source: Source, session: Session, fetchers: list[Fetcher]) -> FetchResult:
     stem = session.pages_dir / source.document_id
     result: FetchResult | None = None
+    errors: list[str] = []
     for index, fetcher in enumerate(fetchers):
         log(f"Fetching with {fetcher.name}")
+        started = time.monotonic()
         result = fetcher.fetch(source.canonical_url, stem)
+        elapsed = time.monotonic() - started
         if result.error is None:
+            log(f"{fetcher.name} succeeded in {elapsed:.2f}s")
             break
+        errors.append(f"{fetcher.name}: {result.error}")
         if index + 1 < len(fetchers):
-            log(f"{fetcher.name} failed: {result.error}; trying {fetchers[index + 1].name}")
+            log(
+                f"{fetcher.name} failed after {elapsed:.2f}s: {result.error}; "
+                f"trying {fetchers[index + 1].name}"
+            )
     if result is None:
         raise RuntimeError("no fetchers configured")
+    if result.error is not None:
+        result.error = " | ".join(errors)
     if result.body_path is not None:
         result.body_path = str(Path(result.body_path).relative_to(session.root))
     return result

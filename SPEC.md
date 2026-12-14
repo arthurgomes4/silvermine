@@ -35,7 +35,8 @@ The pipeline is a deterministic, resumable batch process.
 5. For each queued document:
    1. Attempt the local Crawl4AI fetch.
    2. On local failure, attempt Crawl4AI through Bright Data Scraping Browser.
-   3. On both failures, record the fetch failure and continue to the next document.
+   3. On both failures, record the combined fetch failure and continue to the next document.
+   4. On a Scraping Browser CDP authentication failure, abort the session as a hard configuration failure.
 6. Parse and normalize each successfully fetched document by content type.
 7. Extract ordered blocks and assets. Individual asset failures are recorded and do not stop extraction.
 8. Persist the document bundle and append its terminal manifest entry.
@@ -48,7 +49,7 @@ The pipeline is a deterministic, resumable batch process.
 | D1 | Input valid? | No → abort before discovery. |
 | D2 | Keyword discovery complete? | Limit reached, provider exhausted, continue fetching, or hard failure. |
 | D3 | Local fetch successful and usable? | No → attempt Bright Data Scraping Browser. |
-| D4 | Scraping Browser fetch successful and usable? | No → terminal fetch failure. No ground-truth page is stored. |
+| D4 | Scraping Browser fetch successful and usable? | No → terminal fetch failure. No ground-truth page is stored. CDP authentication failure → hard session failure. |
 | D5 | Content type supported? | No → recorded extraction failure. |
 | D6 | Extraction success? | No → recorded extraction failure. |
 | D7 | Individual asset persistence success? | No → image block with `asset_path: null` and an error. |
@@ -135,6 +136,8 @@ This block owns:
 - Requiring `BRIGHTDATA_API_KEY` when the configured SERP provider needs it.
 - Running Crawl4AI locally without a key.
 - Connecting Crawl4AI to Bright Data Scraping Browser through the configured CDP endpoint on fallback.
+- Treating Scraping Browser CDP authentication failure as a hard session failure rather than a per-document fetch failure.
+- Keeping third-party crawler console output and advertising banners disabled; Silvermine emits the fetch status lines.
 - Preventing credentials or CDP endpoints from being written to any artifact.
 - Rejecting SERP organic result URLs containing userinfo before that SERP page is checkpointed; rejecting such URLs in canonicalization for all other callers.
 - Completing input validation before discovery or SERP requests begin.
@@ -378,6 +381,8 @@ Common fetch representation:
 
 For HTML and XHTML, `body_path` references the rendered HTML returned by Crawl4AI, not the original network response. For PDFs, `body_path` references the original PDF bytes. Valid `fetcher` values are `crawl4ai` and `brightdata_scraping_browser`.
 
+When a failed path still has response metadata, `final_url`, `http_status`, and `content_type` retain that response while `body_path` remains null. When both paths fail, `fetch.error` combines each attempt in order, for example `crawl4ai: HTTP 403 | brightdata_scraping_browser: ...`, and `fetcher` identifies the last attempted path.
+
 ### 6.2 Business Logic
 
 This block owns:
@@ -385,13 +390,20 @@ This block owns:
 - Attempting local Crawl4AI first.
 - Attempting Crawl4AI through Bright Data Scraping Browser once after local failure.
 - One attempt per fetch path per document; the direct-download recovery described below re-requests the URL within the same fetch path and is not an additional attempt or fetcher.
-- Defining fetch failure for either path as a raised error, timeout, HTTP `400` or above, empty body, or detected anti-bot challenge.
-- Detecting challenges from live challenge elements or challenge-iframe sources associated with Cloudflare, PerimeterX, DataDome, or CAPTCHA providers. Article text or code samples that merely mention these systems are not challenges.
+- Reusing one local Crawl4AI crawler instance across the session and closing it when document processing ends, including on a hard failure.
+- Opening one Bright Data Scraping Browser session per fallback document and closing it after that attempt, including on navigation failure; Scraping Browser sessions are limited to one domain.
+- Recording provider navigation failures with their actionable protocol reason, without call logs or source-code context.
+- Treating a Scraping Browser CDP authentication failure as a hard session failure: it affects every remaining document and must not be repeated per URL.
+- Defining fetch failure for either path as a raised error, timeout, HTTP `400` or above, empty body, unusable rendered HTML, or detected anti-bot challenge.
+- Detecting challenges from live interstitial elements or challenge script/iframe sources associated with Cloudflare, PerimeterX, DataDome, or CAPTCHA providers. Article text, provider links, and generic CAPTCHA widgets on an otherwise substantive page are not challenges.
+- Recording an upstream structural rejection such as a response without a usable `<body>` as `unusable rendered HTML`, not as a confirmed anti-bot challenge.
+- Preserving available response metadata on fetch failure and combining both attempt errors when both paths fail.
 - Not persisting a failed local result before attempting the fallback.
 - Storing rendered HTML unchanged at `body_path` for HTML and XHTML.
 - Storing original PDF bytes unchanged at `body_path` for PDFs.
 - Determining the ground-truth extension from the response content type.
 - Persisting the downloaded PDF response rather than a browser PDF-viewer HTML page.
+- Issuing the browser-side PDF recovery request only when the browser is displaying a PDF; ordinary HTML pages are not requested a second time.
 - Recovering direct-download navigations (responses the browser converts to file downloads, such as a PDF served with `Content-Disposition: attachment`) within the failing fetch path: when navigation fails specifically because a download started, that path re-requests the URL through the same browser and captures the resulting download — Playwright's download capture locally, the Scraping Browser's download capture remotely — then stores the downloaded bytes. Recovery is PDF-only and introduces no new fetcher.
 - Validating recovered downloads strictly: a non-empty body beginning with `%PDF-` and a content type of `application/pdf` or a generic binary type such as `binary/octet-stream`. A generic binary content type is normalized to `application/pdf` in the common fetch representation. Local recovery additionally requires the captured navigation response's HTTP status below `400`; the Scraping Browser's download capture exposes no HTTP status, so its fetch record stores `http_status: null`.
 - Never accepting a downloaded HTML or XHTML response as rendered HTML; a direct download other than a validated PDF is a fetch failure of that path, and a failed recovery follows the normal fallback order.
@@ -413,6 +425,7 @@ When both fetch paths fail:
 ### 6.3 Checkpoints and Resume
 
 - Checkpoint `document.json` after a successful fetch and after a terminal fetch failure.
+- Appending no manifest entry for a document interrupted by a hard CDP authentication failure; earlier completed entries remain valid for resume.
 - Skip documents already present in the manifest.
 - Reuse an existing ground-truth page when `document.json` records a successful fetch.
 - Treat an existing ground-truth page without a successful fetch record as inconsistent state and a hard failure.
@@ -425,7 +438,14 @@ The following are suggestions only, not required acceptance criteria:
 - Local fetch success.
 - Scraping Browser fallback success.
 - Challenge markup triggering fallback.
+- Substantive pages with secondary CAPTCHA widgets not triggering fallback.
 - Both-fetch-path failure.
+- Combined dual-fetch errors.
+- Local crawler reuse across documents and cleanup on hard failure.
+- One Scraping Browser session per fallback document.
+- CDP authentication failure aborting the session.
+- Concise provider navigation errors.
+- One network request for ordinary HTML pages.
 - Timeout, HTTP status, and empty-body handling.
 - Rendered-HTML preservation.
 - PDF byte preservation.

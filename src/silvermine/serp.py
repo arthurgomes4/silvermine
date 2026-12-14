@@ -11,7 +11,7 @@ from silvermine.console import log
 REQUEST_URL = "https://ub.api.brightdata.com/request"
 MAX_ATTEMPTS = 3
 BACKOFF_SECONDS = 15.0
-REQUEST_INTERVAL_SECONDS = 4.0
+REQUEST_INTERVAL_SECONDS = 2.0
 TRANSIENT_STATUSES = frozenset({429, 502, 503, 504})
 
 

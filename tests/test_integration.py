@@ -46,8 +46,11 @@ root.append(image);
 
 
 class Handler(BaseHTTPRequestHandler):
+    html_hits = 0
+
     def do_GET(self) -> None:
         if self.path == "/html":
+            Handler.html_hits += 1
             self._send(200, "text/html; charset=utf-8", HTML)
         elif self.path == "/image.png":
             self._send(200, "image/png", PNG)
@@ -58,6 +61,8 @@ class Handler(BaseHTTPRequestHandler):
                 pdf_fixture(),
                 headers={"Content-Disposition": 'attachment; filename="fixture.pdf"'},
             )
+        elif self.path == "/pdf-viewer":
+            self._send(200, "application/pdf", pdf_fixture())
         elif self.path == "/unsupported":
             self._send(200, "application/json", b"{}")
         elif self.path == "/fail":
@@ -80,6 +85,7 @@ class Handler(BaseHTTPRequestHandler):
 
 @pytest.fixture()
 def local_server():
+    Handler.html_hits = 0
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -92,9 +98,14 @@ def local_server():
 
 
 def test_real_local_fetch_and_html_extraction(local_server, tmp_path):
-    result = Crawl4AIFetcher().fetch(f"{local_server}/html", tmp_path / "doc")
+    fetcher = Crawl4AIFetcher()
+    try:
+        result = fetcher.fetch(f"{local_server}/html", tmp_path / "doc")
+    finally:
+        fetcher.close()
     assert result.error is None
     assert (tmp_path / "doc.html").read_bytes().lower().startswith(b"<!doctype html>")
+    assert Handler.html_hits == 1
 
     blocks = extract_html(tmp_path / "doc.html", tmp_path, "ground_truth/pages/doc.html", result.final_url)
     texts = [block.text for block in blocks if isinstance(block, TextBlock)]
@@ -107,6 +118,17 @@ def test_real_local_fetch_and_html_extraction(local_server, tmp_path):
     image = next(block for block in blocks if isinstance(block, ImageBlock))
     assert image.asset_path is not None
     assert (tmp_path / image.asset_path).read_bytes() == PNG
+
+
+def test_real_pdf_viewer_response_is_downloaded(local_server, tmp_path):
+    fetcher = Crawl4AIFetcher()
+    try:
+        result = fetcher.fetch(f"{local_server}/pdf-viewer", tmp_path / "doc")
+    finally:
+        fetcher.close()
+    assert result.error is None
+    assert result.content_type == "application/pdf"
+    assert (tmp_path / "doc.pdf").read_bytes().startswith(b"%PDF-")
 
 
 def test_real_docling_pdf_extraction(tmp_path):

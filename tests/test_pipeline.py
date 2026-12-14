@@ -4,6 +4,7 @@ import pytest
 
 from silvermine import pipeline
 from silvermine.config import RunSpec, Search
+from silvermine.fetchers import FetcherConfigurationError
 from silvermine.fetchers.base import FetchResult
 from silvermine.naming import document_id
 from silvermine.session import Session, Source
@@ -14,6 +15,7 @@ class FakeFetcher:
 
     def __init__(self):
         self.calls = []
+        self.closed = False
 
     def fetch(self, url, body_path):
         self.calls.append(url)
@@ -21,12 +23,21 @@ class FakeFetcher:
         path.write_bytes(b"<html><body><p>x</p></body></html>")
         return FetchResult(url, url, self.name, "t", 200, "text/html", str(path), None)
 
+    def close(self):
+        self.closed = True
+
 
 class FailingFetcher:
     name = "fail"
 
+    def __init__(self):
+        self.closed = False
+
     def fetch(self, url, body_path):
         return FetchResult(url, url, self.name, "t", None, None, None, "down")
+
+    def close(self):
+        self.closed = True
 
 
 def write_sources(session: Session, sources: list[Source]) -> None:
@@ -83,6 +94,7 @@ def test_resume_processes_sources_in_order(tmp_path, monkeypatch, capsys):
     assert "Processing documents: 2 queued, 2 already complete" in resume_output
     assert "[1/2] Skipping completed https://a.com/1" in resume_output
     assert "[2/2] Skipping completed https://a.com/2" in resume_output
+    assert fetcher.closed
 
 
 def test_resume_requires_cdp_url(tmp_path, monkeypatch):
@@ -124,8 +136,53 @@ def test_resume_logs_fetch_failure(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(pipeline, "BrightDataScrapingBrowserFetcher", lambda cdp_url: fetcher)
     pipeline.resume(session.root)
     output = capsys.readouterr().out
-    assert "[1/1] Completed: fetch=failed, extraction=skipped; error=down" in output
+    assert "[1/1] Completed: fetch=failed, extraction=skipped; error=fail: down | fail: down" in output
     assert "Session complete: 0 extracted, 1 fetch failures, 0 extraction failures" in output
+    assert fetcher.closed
+
+
+def test_provider_configuration_failure_aborts_remaining_documents(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRIGHTDATA_CDP_URL", "wss://cdp.example")
+    session = Session.create(tmp_path, RunSpec(label="L", keywords=[], search=Search()))
+    write_sources(session, [make_source("https://a.com/1"), make_source("https://a.com/2")])
+
+    class LocalFailure:
+        name = "local"
+
+        def __init__(self):
+            self.calls = []
+            self.closed = False
+
+        def fetch(self, url, body_path):
+            self.calls.append(url)
+            return FetchResult(url, url, self.name, "t", 403, "text/html", None, "HTTP 403")
+
+        def close(self):
+            self.closed = True
+
+    class FatalRemote:
+        name = "remote"
+
+        def __init__(self):
+            self.calls = []
+            self.closed = False
+
+        def fetch(self, url, body_path):
+            self.calls.append(url)
+            raise FetcherConfigurationError("CDP authentication failed")
+
+        def close(self):
+            self.closed = True
+
+    local, remote = LocalFailure(), FatalRemote()
+    monkeypatch.setattr(pipeline, "Crawl4AIFetcher", lambda: local)
+    monkeypatch.setattr(pipeline, "BrightDataScrapingBrowserFetcher", lambda cdp_url: remote)
+    with pytest.raises(FetcherConfigurationError, match="CDP authentication failed"):
+        pipeline.resume(session.root)
+    assert local.calls == ["https://a.com/1"]
+    assert remote.calls == ["https://a.com/1"]
+    assert local.closed and remote.closed
+    assert session.read_manifest() == []
 
 
 def test_run_creates_session_and_completes(tmp_path, monkeypatch, capsys):

@@ -23,7 +23,7 @@ BRIGHTDATA_SERP_ZONE=serp_api1
 DOCLING_ARTIFACTS_PATH=.docling/models
 ```
 
-`BRIGHTDATA_API_KEY` is required for SERP discovery. `BRIGHTDATA_CDP_URL` is required for the Scraping Browser fallback. Neither value is written to session artifacts. `DOCLING_ARTIFACTS_PATH` keeps Docling model weights inside the project instead of `~/.cache/docling`; it is resolved from the working directory, so use an absolute path if you run from elsewhere, and it must match the `--output-dir` from the install step.
+`BRIGHTDATA_API_KEY` is required for SERP discovery. `BRIGHTDATA_CDP_URL` is required for the Scraping Browser fallback. Neither value is written to session artifacts. The Scraping Browser zone must allow the machine's current public IP; a CDP `407 ip_forbidden` is treated as a fatal configuration error instead of being retried for every URL. Bright Data limits a browser session to one domain, so Silvermine opens a fresh Scraping Browser session for each fallback document. `DOCLING_ARTIFACTS_PATH` keeps Docling model weights inside the project instead of `~/.cache/docling`; it is resolved from the working directory, so use an absolute path if you run from elsewhere, and it must match the `--output-dir` from the install step.
 
 ## Run
 
@@ -64,13 +64,13 @@ The complete `sessions/<session_id>/` directory is the output. `manifest.jsonl` 
 
 ```bash
 # Fast, deterministic unit suite
-uv run pytest
+uv run --with pytest pytest
 
 # Real local browser and Docling extraction
-SILVERMINE_INTEGRATION=1 uv run pytest -m integration
+SILVERMINE_INTEGRATION=1 uv run --with pytest pytest -m integration
 
 # Paid Bright Data SERP, Scraping Browser, and remote download tests
-SILVERMINE_LIVE=1 uv run pytest -m live
+SILVERMINE_LIVE=1 uv run --with pytest pytest -m live
 ```
 
 For the live direct-download test, also set `SILVERMINE_LIVE_PDF_URL` to a public URL that returns a PDF attachment.

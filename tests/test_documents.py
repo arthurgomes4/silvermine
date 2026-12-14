@@ -77,24 +77,28 @@ def test_fallback_to_second_fetcher(session, capsys):
     assert entry.extraction_status == "failed"  # pdf given to extractor without docling -> ExtractionError
     output = capsys.readouterr().out
     assert "Fetching with f1" in output
-    assert "f1 failed: down; trying f2" in output
+    assert "f1 failed after " in output
+    assert ": down; trying f2" in output
     assert "Fetching with f2" in output
+    assert "f2 succeeded in " in output
     assert "Extracting application/pdf" in output
 
 
 def test_both_fetchers_fail(session):
     source = make_source()
-    fetchers = [FakeFetcher("f1", {}, failures={source.canonical_url}), FakeFetcher("f2", {}, failures={source.canonical_url})]
-    entry = process_document(source, session, fetchers)
+    local = FakeFetcher("f1", {}, failures={source.canonical_url}, failure_error="local blocked")
+    remote = FakeFetcher("f2", {}, failures={source.canonical_url}, failure_error="remote down")
+    entry = process_document(source, session, [local, remote])
     assert entry.fetch_status == "failed"
     assert entry.extraction_status == "skipped"
     assert entry.fetcher == "f2"  # last attempted
-    assert entry.error == "down"
+    assert entry.error == "f1: local blocked | f2: remote down"
     doc_dir = session.silver_path(source.document_id)
     assert not (doc_dir / "blocks.jsonl").exists()
     assert not (doc_dir / "content.md").exists()
     doc = json.loads((doc_dir / "document.json").read_text())
     assert doc["ground_truth"]["page"] is None
+    assert doc["fetch"]["error"] == "f1: local blocked | f2: remote down"
     assert doc["extraction"]["status"] == "skipped"
 
 

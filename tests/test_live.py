@@ -34,11 +34,16 @@ def test_live_serp():
 
 @pytest.mark.skipif(not _live("BRIGHTDATA_CDP_URL"), reason="set SILVERMINE_LIVE=1 and BRIGHTDATA_CDP_URL")
 def test_live_scraping_browser_html(tmp_path):
-    result = BrightDataScrapingBrowserFetcher(os.environ["BRIGHTDATA_CDP_URL"]).fetch(
-        "https://example.com", tmp_path / "doc"
-    )
-    assert result.error is None
-    assert (tmp_path / "doc.html").read_text(encoding="utf-8").lower().startswith("<!doctype html>")
+    fetcher = BrightDataScrapingBrowserFetcher(os.environ["BRIGHTDATA_CDP_URL"])
+    try:
+        first = fetcher.fetch("https://example.com", tmp_path / "one")
+        second = fetcher.fetch("https://example.org", tmp_path / "two")
+    finally:
+        fetcher.close()
+    assert first.error is None
+    assert (tmp_path / "one.html").read_text(encoding="utf-8").lower().startswith("<!doctype html>")
+    assert second.error is None
+    assert (tmp_path / "two.html").read_text(encoding="utf-8").lower().startswith("<!doctype html>")
 
 
 @pytest.mark.skipif(
@@ -46,9 +51,11 @@ def test_live_scraping_browser_html(tmp_path):
     reason="set SILVERMINE_LIVE=1, BRIGHTDATA_CDP_URL, and SILVERMINE_LIVE_PDF_URL",
 )
 def test_live_scraping_browser_direct_download_pdf(tmp_path):
-    result = BrightDataScrapingBrowserFetcher(os.environ["BRIGHTDATA_CDP_URL"]).fetch(
-        os.environ["SILVERMINE_LIVE_PDF_URL"], tmp_path / "doc"
-    )
+    fetcher = BrightDataScrapingBrowserFetcher(os.environ["BRIGHTDATA_CDP_URL"])
+    try:
+        result = fetcher.fetch(os.environ["SILVERMINE_LIVE_PDF_URL"], tmp_path / "doc")
+    finally:
+        fetcher.close()
     assert result.error is None
     assert result.http_status is None
     assert result.content_type == "application/pdf"
@@ -73,7 +80,10 @@ def test_live_fallback_and_secret_exclusion(tmp_path):
     run = RunSpec(label="Live fallback", keywords=[Keyword(phrase="live", url_limit=1)], search=Search())
     session = Session.create(tmp_path, run)
     remote = BrightDataScrapingBrowserFetcher(os.environ["BRIGHTDATA_CDP_URL"])
-    entry = process_document(source, session, [FailingFetcher(), remote])
+    try:
+        entry = process_document(source, session, [FailingFetcher(), remote])
+    finally:
+        remote.close()
 
     assert entry.fetch_status == "ok"
     assert entry.fetcher == "brightdata_scraping_browser"

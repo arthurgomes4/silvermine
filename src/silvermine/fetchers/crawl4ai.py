@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import os
 import re
 import tempfile
 import time
@@ -12,7 +13,7 @@ from urllib.parse import urlsplit
 
 from silvermine.session import utc_now_iso
 from silvermine.util import extension_for
-from silvermine.fetchers.base import FetchResult, Fetcher
+from silvermine.fetchers.base import FetcherConfigurationError, FetchResult, Fetcher
 
 LOCAL_NAME = "crawl4ai"
 SCRAPING_BROWSER_NAME = "brightdata_scraping_browser"
@@ -36,79 +37,114 @@ _ANCHOR_CLICK_JS = """(url) => {
     link.click();
 }"""
 
-# In the browser context, refetch the final URL and turn a PDF response into a
-# download. Crawl4AI's `pdf=True` output is a browser printout, not the original
-# response, so only `downloaded_files` is valid PDF ground truth.
+# In the browser context, refetch the final URL only when the browser is
+# displaying a PDF, and turn that response into a download. Crawl4AI's
+# `pdf=True` output is a browser printout, not the original response, so only
+# `downloaded_files` is valid PDF ground truth. Ordinary HTML pages must not
+# pay for a second network request just to learn that they are not PDFs.
 _PDF_DOWNLOAD_JS = """
-try {
-  const response = await fetch(window.location.href, {credentials: "include"});
-  const contentType = (response.headers.get("content-type") || "").toLowerCase();
-  if (contentType.includes("application/pdf")) {
-    const blob = await response.blob();
-    const href = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = href;
-    link.download = "document.pdf";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(href);
-  }
-} finally {
+if (document.contentType !== "application/pdf" &&
+    !document.querySelector('embed[type="application/pdf"], object[type="application/pdf"]')) {
   window.__silvermine_pdf_checked = true;
+} else {
+  try {
+    const response = await fetch(window.location.href, {credentials: "include"});
+    const contentType = (response.headers.get("content-type") || "").toLowerCase();
+    if (contentType.includes("application/pdf")) {
+      const blob = await response.blob();
+      const href = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = href;
+      link.download = "document.pdf";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(href);
+    }
+  } finally {
+    window.__silvermine_pdf_checked = true;
+  }
 }
 """
 
+# Definite challenge markup appears only on interstitial pages. Generic widget
+# markup can protect an ordinary article's secondary form, so it counts only
+# when the page has almost no visible content.
 _CHALLENGE_ATTRS = (
     "cf-challenge",
-    "cf-turnstile",
     "challenge-platform",
     "px-captcha",
     "perimeterx",
     "datadome",
     "dd-captcha",
-    "g-recaptcha",
-    "h-captcha",
 )
+_WIDGET_ATTRS = ("cf-turnstile", "g-recaptcha", "h-captcha")
 _CHALLENGE_SOURCES = (
     "challenges.cloudflare.com",
     "cdn-cgi/challenge-platform",
     "px-cdn.net",
-    "datadome.co",
-    "google.com/recaptcha",
-    "hcaptcha.com",
+    "captcha-delivery.com",
 )
+_WIDGET_SOURCES = ("google.com/recaptcha", "hcaptcha.com", "datadome.co")
+_WIDGET_MAX_TEXT_CHARS = 500
 
 
 class _ChallengeParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
-        self.detected = False
+        self.definite = False
+        self.widget = False
+        self.visible_chars = 0
+        self._ignored_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in ("script", "style"):
+            self._ignored_depth += 1
         self._inspect(tag, attrs)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._inspect(tag, attrs)
 
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style") and self._ignored_depth:
+            self._ignored_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._ignored_depth:
+            self.visible_chars += len(data.strip())
+
     def _inspect(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         for name, value in attrs:
-            marker = f"{name}={value or ''}".lower()
-            if any(challenge in marker for challenge in _CHALLENGE_ATTRS):
-                self.detected = True
-                return
-            if name in ("src", "data-src") and value:
+            marker = (value or "").lower()
+            if name in ("id", "class"):
+                if self._has_marker(marker, _CHALLENGE_ATTRS):
+                    self.definite = True
+                elif self._has_marker(marker, _WIDGET_ATTRS):
+                    self.widget = True
+            if tag in ("script", "iframe") and name in ("src", "data-src") and value:
                 source = value.lower()
                 if any(challenge in source for challenge in _CHALLENGE_SOURCES):
-                    self.detected = True
-                    return
+                    self.definite = True
+                elif any(widget in source for widget in _WIDGET_SOURCES):
+                    self.widget = True
+
+    @staticmethod
+    def _has_marker(value: str, markers: tuple[str, ...]) -> bool:
+        # A marker may carry a provider suffix (`cf-challenge-running`) but
+        # must be its own token, so article links and data attributes cannot
+        # turn a mention into a challenge.
+        return any(
+            token == marker or token.startswith(f"{marker}-")
+            for token in value.split()
+            for marker in markers
+        )
 
 
 def is_challenge(html: str) -> bool:
-    """Detect live challenge markup, never textual mentions of providers."""
+    """Detect a blocking interstitial, never provider names in article text."""
     parser = _ChallengeParser()
     parser.feed(html)
-    return parser.detected
+    return parser.definite or (parser.widget and parser.visible_chars < _WIDGET_MAX_TEXT_CHARS)
 
 
 class Crawl4AIFetcher(Fetcher):
@@ -121,47 +157,97 @@ class Crawl4AIFetcher(Fetcher):
     def __init__(self, cdp_url: str | None = None, name: str = LOCAL_NAME) -> None:
         self.name = name
         self._cdp_url = cdp_url
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._crawler = None
+        self._downloads: tempfile.TemporaryDirectory | None = None
 
     def fetch(self, url: str, body_path: Path) -> FetchResult:
         try:
-            return self._fetch(url, body_path)
+            return self._run(self._fetch(url, body_path))
         except Exception as e:
-            return self._failure(url, self._safe_error(e))
+            error = self._safe_error(e)
+            if self._is_cdp_auth_failure(error):
+                raise FetcherConfigurationError(
+                    f"{self.name}: CDP authentication failed (407); verify the zone credentials "
+                    f"and allow this machine's IP in Bright Data. {error}"
+                ) from e
+            return self._failure(url, error)
 
-    def _fetch(self, url: str, body_path: Path) -> FetchResult:
-        from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig
+    def close(self) -> None:
+        if self._loop is not None:
+            self._loop.run_until_complete(self._stop_crawler())
+            self._loop.close()
+            self._loop = None
+        if self._downloads is not None:
+            self._downloads.cleanup()
+            self._downloads = None
 
-        with tempfile.TemporaryDirectory(prefix="silvermine-download-") as downloads:
-            browser_config = BrowserConfig(
-                browser_type="chromium",
-                headless=True,
-                accept_downloads=True,
-                downloads_path=downloads,
-                # Bright Data forbids UA overrides; an empty string skips
-                # Crawl4AI's forced User-Agent and client-hint headers.
-                **(
-                    {"cdp_url": self._cdp_url, "user_agent": ""}
-                    if self._cdp_url
-                    else {}
-                ),
-            )
+    def _run(self, coroutine):
+        if self._loop is None:
+            self._loop = asyncio.new_event_loop()
+        return self._loop.run_until_complete(coroutine)
+
+    async def _stop_crawler(self) -> None:
+        if self._crawler is not None:
+            await self._crawler.close()
+            self._crawler = None
+
+    async def _fetch(self, url: str, body_path: Path) -> FetchResult:
+        from crawl4ai import CrawlerRunConfig
+
+        try:
+            crawler = await self._start_crawler()
             run_config = CrawlerRunConfig(
                 js_code_before_wait=_PDF_DOWNLOAD_JS,
                 wait_for="js:() => window.__silvermine_pdf_checked === true",
                 wait_for_timeout=5000,
+                verbose=False,
             )
+            result = await crawler.arun(url=url, config=run_config)
+            return await self._result(url, result, body_path)
+        finally:
+            # Bright Data allows one domain per browser session, so the remote
+            # session must not outlive the document that established it.
+            if self._cdp_url:
+                await self._stop_crawler()
 
-            async def crawl():
-                async with AsyncWebCrawler(config=browser_config) as crawler:
-                    return await crawler.arun(url=url, config=run_config)
+    async def _start_crawler(self):
+        from crawl4ai import AsyncWebCrawler, BrowserConfig
 
-            result = asyncio.run(crawl())
-            return self._result(url, result, body_path)
+        if self._crawler is not None:
+            return self._crawler
+        os.environ.setdefault("CRAWL4AI_NO_CLOUD_NOTICE", "1")
+        if self._downloads is None:
+            self._downloads = tempfile.TemporaryDirectory(prefix="silvermine-download-")
+        browser_config = BrowserConfig(
+            browser_type="chromium",
+            headless=True,
+            accept_downloads=True,
+            downloads_path=self._downloads.name,
+            verbose=False,
+            # Bright Data forbids UA overrides; an empty string skips
+            # Crawl4AI's forced User-Agent and client-hint headers.
+            **(
+                {
+                    "cdp_url": self._cdp_url,
+                    "user_agent": "",
+                    # Stop the local Playwright transport when the fetcher
+                    # closes; the remote Scraping Browser is disconnected.
+                    "cdp_cleanup_on_close": True,
+                }
+                if self._cdp_url
+                else {}
+            ),
+        )
+        crawler = AsyncWebCrawler(config=browser_config)
+        await crawler.start()
+        self._crawler = crawler
+        return crawler
 
-    def _result(self, url: str, result, body_path: Path) -> FetchResult:
+    async def _result(self, url: str, result, body_path: Path) -> FetchResult:
         status = self._status(result)
         if status is not None and status >= 400:
-            return self._failure(url, f"HTTP {status}")
+            return self._failure(url, f"HTTP {status}", result)
 
         download = self._downloaded_pdf(result)
         if download is not None:
@@ -170,26 +256,42 @@ class Crawl4AIFetcher(Fetcher):
             return self._store_recovered(url, final_url, self._status(result), media, body, body_path)
 
         if getattr(result, "downloaded_files", None):
-            return self._failure(url, "download did not produce a valid PDF")
+            return self._failure(url, "download did not produce a valid PDF", result)
 
         if self._is_direct_download(result):
-            return asyncio.run(self._capture_download(url, body_path))
+            return await self._capture_download(url, body_path)
 
         if not result.success:
             error = getattr(result, "error_message", None) or "crawl4ai reported failure"
-            return self._failure(url, self._safe_error(RuntimeError(error)))
+            return self._failure(url, self._concise_result_error(error), result)
 
         html = getattr(result, "html", "") or ""
         if not html.strip():
-            return self._failure(url, "empty body")
+            return self._failure(url, "empty body", result)
         if is_challenge(html):
-            return self._failure(url, "anti-bot challenge detected")
+            return self._failure(url, "anti-bot challenge detected", result)
 
         content_type = self._header(result, "content-type") or "text/html"
         media = content_type.split(";", 1)[0].strip().lower()
         if media == "application/pdf":
-            return self._failure(url, "PDF response was not downloaded; browser PDF-viewer HTML refused")
+            return self._failure(
+                url, "PDF response was not downloaded; browser PDF-viewer HTML refused", result
+            )
         return self._store(url, result, body_path, html.encode("utf-8"), content_type)
+
+    @staticmethod
+    def _concise_result_error(error: str) -> str:
+        error = error.strip()
+        prefix = "Blocked by anti-bot protection: Structural:"
+        if error.startswith(prefix):
+            return f"unusable rendered HTML:{error[len(prefix):]}"
+        # Crawl4AI wraps navigation failures in a generic first line, then
+        # appends the actionable protocol error, call log, and source context.
+        # The last line before those diagnostics is the reason to preserve.
+        diagnostics = "\nCall log:"
+        main = error.split(diagnostics, 1)[0].split("\nCode context:", 1)[0]
+        lines = [line.strip() for line in main.splitlines() if line.strip()]
+        return lines[-1] if lines else error
 
     def _store(self, url: str, result, body_path: Path, body: bytes, content_type: str) -> FetchResult:
         path = body_path.with_suffix(f".{extension_for(content_type, url)}")
@@ -364,20 +466,26 @@ class Crawl4AIFetcher(Fetcher):
         return None
 
     def _safe_error(self, error: Exception) -> str:
-        text = f"{type(error).__name__}: {error}"
+        # Provider exceptions append long call logs; the first line carries the
+        # actionable reason, and everything after it repeats connection state.
+        text = str(error).strip()
+        first_line = text.splitlines()[0] if text else type(error).__name__
+        safe = f"{type(error).__name__}: {first_line}"
         if self._cdp_url:
-            text = text.replace(self._cdp_url, "<cdp-endpoint>")
-        text = re.sub(r"\bwss?://\S+", "<cdp-endpoint>", text)
-        return text
+            safe = safe.replace(self._cdp_url, "<cdp-endpoint>")
+        return re.sub(r"\bwss?://\S+", "<cdp-endpoint>", safe)
 
-    def _failure(self, url: str, error: str) -> FetchResult:
+    def _is_cdp_auth_failure(self, error: str) -> bool:
+        return bool(self._cdp_url) and "connect_over_cdp" in error and "407 Auth Failed" in error
+
+    def _failure(self, url: str, error: str, result=None) -> FetchResult:
         return FetchResult(
             requested_url=url,
-            final_url=url,
+            final_url=str(getattr(result, "url", None) or url),
             fetcher=self.name,
             fetched_at=utc_now_iso(),
-            http_status=None,
-            content_type=None,
+            http_status=self._status(result) if result is not None else None,
+            content_type=self._header(result, "content-type") if result is not None else None,
             body_path=None,
             error=error,
         )

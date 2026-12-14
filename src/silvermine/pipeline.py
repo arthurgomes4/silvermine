@@ -63,23 +63,27 @@ def _execute(session: Session) -> Session:
     total = len(sources)
     log(f"Processing documents: {total} queued, {len(done)} already complete")
 
-    for index, source in enumerate(sources, start=1):
-        if source.document_id in done:
-            log(f"[{index}/{total}] Skipping completed {source.canonical_url}")
-            continue
-        log(f"[{index}/{total}] Processing {source.canonical_url}")
-        entry = process_document(source, session, fetchers) # process the document and return the updated line to be added to the manifest
-        store.append_jsonl(session.manifest_jsonl, asdict(entry)) # update the manifest
-        error = f"; error={entry.error}" if entry.error is not None else ""
-        log(f"[{index}/{total}] Completed: fetch={entry.fetch_status}, extraction={entry.extraction_status}{error}")
+    try:
+        for index, source in enumerate(sources, start=1):
+            if source.document_id in done:
+                log(f"[{index}/{total}] Skipping completed {source.canonical_url}")
+                continue
+            log(f"[{index}/{total}] Processing {source.canonical_url}")
+            entry = process_document(source, session, fetchers) # process the document and return the updated line to be added to the manifest
+            store.append_jsonl(session.manifest_jsonl, asdict(entry)) # update the manifest
+            error = f"; error={entry.error}" if entry.error is not None else ""
+            log(f"[{index}/{total}] Completed: fetch={entry.fetch_status}, extraction={entry.extraction_status}{error}")
 
-    manifest = session.read_manifest()
-    extracted = sum(entry["extraction_status"] == "ok" for entry in manifest)
-    fetch_failures = sum(entry["fetch_status"] == "failed" for entry in manifest)
-    extraction_failures = sum(entry["extraction_status"] == "failed" for entry in manifest)
-    log(
-        f"Session complete: {extracted} extracted, "
-        f"{fetch_failures} fetch failures, {extraction_failures} extraction failures"
-    )
+        manifest = session.read_manifest()
+        extracted = sum(entry["extraction_status"] == "ok" for entry in manifest)
+        fetch_failures = sum(entry["fetch_status"] == "failed" for entry in manifest)
+        extraction_failures = sum(entry["extraction_status"] == "failed" for entry in manifest)
+        log(
+            f"Session complete: {extracted} extracted, "
+            f"{fetch_failures} fetch failures, {extraction_failures} extraction failures"
+        )
+    finally:
+        for fetcher in fetchers:
+            fetcher.close()
     log(f"Output: {session.root}")
     return session

@@ -50,10 +50,10 @@ def extract_html(body_path, silver_dir, page_path: str, base_url: str) -> list[B
 def _normalize(html: str, url: str):
     """Run Crawl4AI normalization on a stored HTML string: no browser, no
     network. Produces cleaned HTML, Markdown, tables, and media candidates."""
-    from crawl4ai import AsyncWebCrawler, CrawlerRunConfig
+    from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig
 
     async def process():
-        crawler = AsyncWebCrawler()
+        crawler = AsyncWebCrawler(config=BrowserConfig(verbose=False))
         return await crawler.aprocess_html(
             url=url,
             html=html,
