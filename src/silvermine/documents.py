@@ -7,6 +7,7 @@ from pathlib import Path
 
 from silvermine import store
 from silvermine.blocks import Block, blocks_to_markdown, to_record
+from silvermine.console import log
 from silvermine.extraction import ExtractionError, extract
 from silvermine.fetchers import FetchResult, Fetcher
 from silvermine.session import Session, Source, utc_now_iso
@@ -39,6 +40,8 @@ def process_document(source: Source, session: Session, fetchers: list[Fetcher]) 
     if fetch is None:
         _reject_orphan_raw_page(session, source.document_id)
         fetch = _fetch(source, session, fetchers)
+    else:
+        log(f"Reusing stored fetch for {source.canonical_url}")
 
     if fetch.error is not None:
         extraction = {"status": "skipped", "parser": None, "error": None}
@@ -84,10 +87,13 @@ def _reject_orphan_raw_page(session: Session, document_id: str) -> None:
 def _fetch(source: Source, session: Session, fetchers: list[Fetcher]) -> FetchResult:
     stem = session.pages_dir / source.document_id
     result: FetchResult | None = None
-    for fetcher in fetchers:
+    for index, fetcher in enumerate(fetchers):
+        log(f"Fetching with {fetcher.name}")
         result = fetcher.fetch(source.canonical_url, stem)
         if result.error is None:
             break
+        if index + 1 < len(fetchers):
+            log(f"{fetcher.name} failed: {result.error}; trying {fetchers[index + 1].name}")
     if result is None:
         raise RuntimeError("no fetchers configured")
     if result.body_path is not None:
@@ -96,6 +102,8 @@ def _fetch(source: Source, session: Session, fetchers: list[Fetcher]) -> FetchRe
 
 
 def _extract(session: Session, source: Source, fetch: FetchResult, doc_dir: Path) -> dict:
+    media = (fetch.content_type or "").split(";", 1)[0].strip().lower() or "unknown"
+    log(f"Extracting {media}")
     try:
         blocks, parser = extract(
             fetch.content_type or "",

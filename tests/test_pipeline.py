@@ -22,6 +22,13 @@ class FakeFetcher:
         return FetchResult(url, url, self.name, "t", 200, "text/html", str(path), None)
 
 
+class FailingFetcher:
+    name = "fail"
+
+    def fetch(self, url, body_path):
+        return FetchResult(url, url, self.name, "t", None, None, None, "down")
+
+
 def write_sources(session: Session, sources: list[Source]) -> None:
     session.sources_jsonl.write_text(
         "".join(
@@ -49,7 +56,7 @@ def make_source(url: str) -> Source:
     )
 
 
-def test_resume_processes_sources_in_order(tmp_path, monkeypatch):
+def test_resume_processes_sources_in_order(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("BRIGHTDATA_CDP_URL", "wss://cdp.example")
     session = Session.create(tmp_path, RunSpec(label="L", keywords=[], search=Search()))
     sources = [make_source("https://a.com/1"), make_source("https://a.com/2")]
@@ -62,11 +69,20 @@ def test_resume_processes_sources_in_order(tmp_path, monkeypatch):
     manifest = session.read_manifest()
     assert [m["document_id"] for m in manifest] == [s.document_id for s in sources]
     assert all(m["fetch_status"] == "ok" and m["fetcher"] == "t" for m in manifest)
+    output = capsys.readouterr().out
+    assert "URL discovery already complete; using sources.jsonl" in output
+    assert "[1/2] Processing https://a.com/1" in output
+    assert "[2/2] Processing https://a.com/2" in output
+    assert "Session complete: 2 extracted, 0 fetch failures, 0 extraction failures" in output
 
     # Already-processed documents are not fetched again.
     fetcher.calls.clear()
     pipeline.resume(session.root)
     assert fetcher.calls == []
+    resume_output = capsys.readouterr().out
+    assert "Processing documents: 2 queued, 2 already complete" in resume_output
+    assert "[1/2] Skipping completed https://a.com/1" in resume_output
+    assert "[2/2] Skipping completed https://a.com/2" in resume_output
 
 
 def test_resume_requires_cdp_url(tmp_path, monkeypatch):
@@ -98,9 +114,23 @@ def test_resume_with_sources_does_not_require_api_key(tmp_path, monkeypatch):
     assert len(session.read_manifest()) == 1
 
 
-def test_run_creates_session_and_completes(tmp_path, monkeypatch):
+def test_resume_logs_fetch_failure(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("BRIGHTDATA_CDP_URL", "wss://cdp.example")
-    monkeypatch.setenv("BRIGHTDATA_API_KEY", "k")
+    session = Session.create(tmp_path, RunSpec(label="L", keywords=[], search=Search()))
+    write_sources(session, [make_source("https://a.com/1")])
+
+    fetcher = FailingFetcher()
+    monkeypatch.setattr(pipeline, "Crawl4AIFetcher", lambda: fetcher)
+    monkeypatch.setattr(pipeline, "BrightDataScrapingBrowserFetcher", lambda cdp_url: fetcher)
+    pipeline.resume(session.root)
+    output = capsys.readouterr().out
+    assert "[1/1] Completed: fetch=failed, extraction=skipped; error=down" in output
+    assert "Session complete: 0 extracted, 1 fetch failures, 0 extraction failures" in output
+
+
+def test_run_creates_session_and_completes(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BRIGHTDATA_CDP_URL", "wss://cdp.example")
+    monkeypatch.setenv("BRIGHTDATA_API_KEY", "secret-api-key")
     run_file = tmp_path / "run.jsonc"
     run_file.write_text(json.dumps({"label": "L", "keywords": [{"phrase": "k", "url_limit": 1}]}))
 
@@ -118,3 +148,16 @@ def test_run_creates_session_and_completes(tmp_path, monkeypatch):
     assert session.sources_jsonl.is_file()
     assert len(session.read_manifest()) == 1
     assert (session.silver_dir / document_id("https://a.com/1") / "content.md").is_file()
+    output = capsys.readouterr().out
+    assert f"Starting session: {session.root}" in output
+    assert "Starting URL discovery" in output
+    assert "Keyword 1/1: 'k'" in output
+    assert "Fetching SERP page 1 for 'k'" in output
+    assert "SERP page 1: unique URLs=1, limit=1" in output
+    assert "URL selection complete: 1 unique documents" in output
+    assert "[1/1] Processing https://a.com/1" in output
+    assert "[1/1] Completed: fetch=ok, extraction=ok" in output
+    assert "Session complete: 1 extracted, 0 fetch failures, 0 extraction failures" in output
+    assert f"Output: {session.root}" in output
+    assert "secret-api-key" not in output
+    assert "wss://cdp.example" not in output

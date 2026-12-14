@@ -1,16 +1,44 @@
 """Bright Data SERP API client."""
 
 import json
+import time
 from urllib.parse import quote_plus, urlsplit
 
 import httpx
 
+from silvermine.console import log
+
 REQUEST_URL = "https://ub.api.brightdata.com/request"
 MAX_ATTEMPTS = 3
+BACKOFF_SECONDS = 15.0
+REQUEST_INTERVAL_SECONDS = 4.0
+TRANSIENT_STATUSES = frozenset({429, 502, 503, 504})
 
 
 class SerpError(Exception):
-    """Transport failure after retries, or an empty/malformed provider payload."""
+    """Transport/provider failure after retries, or an empty/malformed payload."""
+
+
+def _provider_failure(response: httpx.Response) -> tuple[bool, str] | None:
+    """Classify a failed provider response as (transient, detail); None on success.
+
+    The direct API reports target-level failures through x-brd-* headers with
+    outer HTTP 200 and often an empty body. HTTP 429/502/503/504 are transient.
+    """
+    headers = response.headers
+    code = headers.get("x-brd-error-code") or headers.get("x-brd-err-code")
+    message = headers.get("x-brd-error") or headers.get("x-brd-err-msg")
+    try:
+        inner = int(headers["x-brd-status-code"])
+    except (KeyError, ValueError):
+        inner = None
+    status = response.status_code if response.status_code >= 400 else inner
+    if not code and (status is None or status < 400):
+        return None
+    detail = " ".join(
+        part for part in (f"HTTP {status}" if status is not None else None, code, message) if part
+    )
+    return status in TRANSIENT_STATUSES, detail
 
 
 class SerpClient:
@@ -19,6 +47,7 @@ class SerpClient:
             raise ValueError(f"unsupported search engine: {engine!r}")
         self._zone = zone
         self._locale = locale
+        self._paced = False
         self._client = httpx.Client(
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             timeout=httpx.Timeout(60.0),
@@ -30,9 +59,14 @@ class SerpClient:
     def fetch_page(self, phrase: str, page: int) -> dict:
         """Fetch one SERP page and return the provider response unchanged.
 
-        Retries up to two times on transport errors (three attempts total).
-        Raises SerpError on exhaustion or on an empty/malformed payload.
+        Retries up to two times on transport errors and transient provider
+        failures, backing off before the latter (three attempts total).
+        Raises SerpError on exhaustion or on a permanent provider failure
+        or an empty/malformed payload.
         """
+        if self._paced:
+            time.sleep(REQUEST_INTERVAL_SECONDS)
+        self._paced = True
         payload = {
             "zone": self._zone,
             "url": self._search_url(phrase, page),
@@ -42,12 +76,25 @@ class SerpClient:
         for attempt in range(MAX_ATTEMPTS):
             try:
                 response = self._client.post(REQUEST_URL, json=payload)
-            except httpx.TransportError:
+            except httpx.TransportError as e:
                 if attempt == MAX_ATTEMPTS - 1:
                     raise SerpError(f"SERP request failed after {MAX_ATTEMPTS} attempts: {phrase!r} page {page}")
+                log(
+                    f"SERP attempt {attempt + 1}/{MAX_ATTEMPTS} failed for {phrase!r}, "
+                    f"page {page}; retrying: {type(e).__name__}: {e}"
+                )
                 continue
-            if response.status_code >= 400:
-                raise SerpError(f"SERP request returned HTTP {response.status_code}: {phrase!r} page {page}")
+            failure = _provider_failure(response)
+            if failure is not None:
+                transient, detail = failure
+                if transient and attempt < MAX_ATTEMPTS - 1:
+                    log(
+                        f"SERP attempt {attempt + 1}/{MAX_ATTEMPTS} failed for {phrase!r}, "
+                        f"page {page}; retrying in {BACKOFF_SECONDS:.0f}s: {detail}"
+                    )
+                    time.sleep(BACKOFF_SECONDS)
+                    continue
+                raise SerpError(f"SERP provider failure: {detail}: {phrase!r} page {page}")
             return self._parse(response, phrase, page)
         raise AssertionError("unreachable")
 

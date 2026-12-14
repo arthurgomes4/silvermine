@@ -3,6 +3,7 @@
 import json
 
 from silvermine.config import Keyword
+from silvermine.console import log
 from silvermine.naming import canonicalize_url, document_id, keyword_id
 from silvermine.serp import SerpClient
 from silvermine.session import Session, utc_now_iso
@@ -22,7 +23,9 @@ class Discovery:
         """
         if self.session.sources_jsonl.exists():
             return
-        for keyword in self.session.run.keywords:
+        keywords = self.session.run.keywords
+        for index, keyword in enumerate(keywords, start=1):
+            log(f"Keyword {index}/{len(keywords)}: {keyword.phrase!r}")
             self._process_keyword(keyword, keyword_id(keyword.phrase))
         self._write_sources(self.session.run.keywords)
 
@@ -40,10 +43,12 @@ class Discovery:
             "pages": [],
         }
         if data["status"] == "complete":
+            log(f"Keyword {keyword.phrase!r} already complete; skipping")
             return
         if data["pages"] and not data["pages"][-1]["response"].get("organic"):
             # The provider was already exhausted; the complete marker was lost
             # to an interrupted run. Never fetch past an empty page.
+            log(f"Keyword {keyword.phrase!r} already exhausted; marking complete")
             data["status"] = "complete"
             self._checkpoint_keyword(keyword_id_value, data)
             return
@@ -55,6 +60,7 @@ class Discovery:
                     f"{keyword.phrase!r} with {len(self._unique_urls(data['pages']))} of "
                     f"{keyword.url_limit} unique URLs; discovery did not terminate normally"
                 )
+            log(f"Fetching SERP page {page} for {keyword.phrase!r}")
             response = self.serp.fetch_page(keyword.phrase, page)
             data["pages"].append(
                 {
@@ -66,7 +72,10 @@ class Discovery:
             )
             self._checkpoint_keyword(keyword_id_value, data)
             if not response.get("organic"):
+                log(f"SERP results exhausted for {keyword.phrase!r} on page {page}")
                 break
+            unique = len(self._unique_urls(data["pages"]))
+            log(f"SERP page {page}: unique URLs={unique}, limit={keyword.url_limit}")
         data["status"] = "complete"
         self._checkpoint_keyword(keyword_id_value, data)
 
@@ -112,6 +121,7 @@ class Discovery:
                     {"keyword_id": keyword_id_value, "serp_page": page, "position": position}
                 )
         write_jsonl(self.session.sources_jsonl, list(sources.values()))
+        log(f"URL selection complete: {len(sources)} unique documents")
 
 
 def _iter_results(pages: list[dict]):

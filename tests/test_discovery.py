@@ -33,7 +33,7 @@ def run_discovery(session, serp):
     return session.read_sources()
 
 
-def test_limit_reached_stops_fetching(tmp_path):
+def test_limit_reached_stops_fetching(tmp_path, capsys):
     session = make_session(tmp_path, [Keyword(phrase="k", url_limit=1)])
     serp = FakeSerp({("k", 1): ["https://a.com/1", "https://a.com/2"]})
     sources = run_discovery(session, serp)
@@ -43,6 +43,11 @@ def test_limit_reached_stops_fetching(tmp_path):
     assert source.discoveries == [{"keyword_id": source.keyword_ids[0], "serp_page": 1, "position": 1}]
     data = json.loads(session.keyword_path(source.keyword_ids[0]).read_text())
     assert data["status"] == "complete" and len(data["pages"]) == 1
+    output = capsys.readouterr().out
+    assert "Keyword 1/1: 'k'" in output
+    assert "Fetching SERP page 1 for 'k'" in output
+    assert "SERP page 1: unique URLs=2, limit=1" in output
+    assert "URL selection complete: 1 unique documents" in output
 
 
 def test_exhaustion_completes_with_fewer_urls(tmp_path):
@@ -133,14 +138,18 @@ def test_global_dedup_keeps_all_discoveries(tmp_path):
     assert [d["serp_page"] for d in shared.discoveries] == [1, 1]
 
 
-def test_resume_skips_complete_keywords(tmp_path):
+def test_resume_skips_complete_keywords(tmp_path, capsys):
     session = make_session(tmp_path, [Keyword(phrase="k", url_limit=1)])
     serp = FakeSerp({("k", 1): ["https://a.com/1"]})
     Discovery(session, serp).run()
+    capsys.readouterr()
+    # Simulate a crash after the keyword checkpoint but before sources.jsonl.
+    session.sources_jsonl.unlink()
     fresh = FakeSerp({})
     Discovery(session, fresh).run()  # resuming: complete keyword not refetched
     assert fresh.calls == []
     assert len(session.read_sources()) == 1
+    assert "Keyword 'k' already complete; skipping" in capsys.readouterr().out
 
 
 def test_resume_continues_incomplete_keyword_at_next_page(tmp_path):

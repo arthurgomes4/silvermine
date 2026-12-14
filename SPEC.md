@@ -239,9 +239,12 @@ This block owns:
 - Storing the complete final page even when it contains more URLs than needed.
 - Storing all fetched pages in one keyword file.
 - Leaving URLs inside page responses.
-- Retrying SERP requests up to two times on transport errors, for three attempts total.
+- Retrying SERP requests up to two times on transport errors and transient provider failures, for three attempts total.
+- Waiting 2 seconds between SERP page requests to pace the provider; retry backoffs are not extended by this delay.
+- Detecting provider-reported failures through `x-brd-*` response headers, which the direct API returns with outer HTTP 200 and often an empty body.
+- Treating provider HTTP 429, 502, 503, and 504 as transient and waiting 15 seconds before retrying, per the provider's documented backoff minimum.
 - Aborting the session after retries are exhausted.
-- Hard-failing on an empty response body or malformed provider payload.
+- Hard-failing on a permanent provider-reported failure, an empty response body without provider error headers, or a malformed provider payload.
 - Treating `max_pages` as a safety cap; reaching it before the URL limit or an empty provider page is a hard failure, including when the final page contains only duplicates or unusable URLs.
 
 Canonicalization is defined here because Discovery is its first consumer:
@@ -278,6 +281,8 @@ The following are suggestions only, not required acceptance criteria:
 - Exhausted below the limit.
 - Complete final-page storage.
 - Retry behavior.
+- Transient provider-failure retry and backoff.
+- Pacing between page requests.
 - Malformed or empty responses.
 - `max_pages` hard failure.
 - Checkpoint resume without duplicate fetches.

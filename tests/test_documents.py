@@ -67,7 +67,7 @@ def test_success_writes_silver_bundle(session):
     assert doc["discoveries"] == source.discoveries
 
 
-def test_fallback_to_second_fetcher(session):
+def test_fallback_to_second_fetcher(session, capsys):
     source = make_source()
     failing = FakeFetcher("f1", {}, failures={source.canonical_url})
     ok = FakeFetcher("f2", {source.canonical_url: ("application/pdf", "%PDF-")})
@@ -75,6 +75,11 @@ def test_fallback_to_second_fetcher(session):
     assert [f.attempts for f in (failing, ok)] == [[source.canonical_url], [source.canonical_url]]
     assert entry.fetcher == "f2"
     assert entry.extraction_status == "failed"  # pdf given to extractor without docling -> ExtractionError
+    output = capsys.readouterr().out
+    assert "Fetching with f1" in output
+    assert "f1 failed: down; trying f2" in output
+    assert "Fetching with f2" in output
+    assert "Extracting application/pdf" in output
 
 
 def test_both_fetchers_fail(session):
@@ -118,15 +123,19 @@ def test_failed_extraction_removes_stale_silver_artifacts(session):
     assert (doc_dir / "document.json").is_file()
 
 
-def test_resume_reuses_recorded_fetch(session):
+def test_resume_reuses_recorded_fetch(session, capsys):
     source = make_source()
     # First pass succeeds.
     process_document(source, session, [FakeFetcher("t", {source.canonical_url: ("text/html", HTML)})])
+    capsys.readouterr()
     # Second pass would fail if it fetched again.
     entry = process_document(source, session, [FakeFetcher("again", {}, failures={source.canonical_url})])
     assert (entry.fetch_status, entry.extraction_status) == ("ok", "ok")
     doc = json.loads((session.silver_path(source.document_id) / "document.json").read_text())
     assert doc["fetch"]["fetcher"] == "t"  # original fetch metadata preserved
+    output = capsys.readouterr().out
+    assert f"Reusing stored fetch for {source.canonical_url}" in output
+    assert "Fetching with again" not in output
 
 
 def test_orphan_raw_page_is_hard_failure(session):
@@ -136,7 +145,7 @@ def test_orphan_raw_page_is_hard_failure(session):
         process_document(source, session, [FakeFetcher("t", {source.canonical_url: ("text/html", HTML)})])
 
 
-def test_cdp_endpoint_is_excluded_from_artifacts(session):
+def test_cdp_endpoint_is_excluded_from_artifacts(session, capsys):
     source = make_source()
     endpoint = "wss://brd-cdp.example.secret:9222"
     failing = FakeFetcher(
@@ -154,3 +163,4 @@ def test_cdp_endpoint_is_excluded_from_artifacts(session):
     assert endpoint not in manifest_text
     assert "<cdp-endpoint>" in document_text
     assert "<cdp-endpoint>" in manifest_text
+    assert endpoint not in capsys.readouterr().out
